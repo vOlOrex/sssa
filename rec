@@ -1,0 +1,2226 @@
+--[[ config ]]
+
+local secret_key = getgenv().nil_secret_key
+
+assert(type(secret_key) == "string" and #secret_key > 0, "nil_receiver: getgenv().nil_secret_key is not set")
+
+--[[ services ]]
+
+local cloneref = cloneref or function(obj)
+	return obj
+end
+
+local Services = {
+	players = cloneref(game:GetService("Players")),
+	replicated_storage = cloneref(game:GetService("ReplicatedStorage")),
+	http_service = cloneref(game:GetService("HttpService")),
+	teleport_service = cloneref(game:GetService("TeleportService")),
+	user_input_service = cloneref(game:GetService("UserInputService")),
+	tween_service = cloneref(game:GetService("TweenService")),
+	workspace = cloneref(game:GetService("Workspace")),
+}
+Services.local_player = Services.players.LocalPlayer
+
+--[[ paths ]]
+
+local remote_folder = Services.replicated_storage:WaitForChild("Remotes")
+
+local Remotes = {
+	trade_event = remote_folder:WaitForChild("TradeEvent"),
+	commf = remote_folder:WaitForChild("CommF_"),
+}
+
+local Module = {
+	item_config = require(Services.replicated_storage:WaitForChild("ItemConfig")),
+}
+
+--[[ constants ]]
+
+local rgb = Color3.fromRGB
+
+local Constants = {
+	api_base = "https://project-nil.vercel.app",
+	server_key = "m5nzinnrBjKRlWvKncKgA7SwqARAV7nuJv2UNLVkJRg=",
+	icon_url = "https://project-nil.vercel.app/small_icon.png",
+	icon_file = "project_nil.png",
+	poll_seconds = 3,
+	seat_timeout = 5,
+	teleport_cooldown = 15,
+	pending_timeout = 45,
+	-- loader_url = "https://project-nil.vercel.app/receiver.luau",
+	travel_timeout = 15,
+	travel_by_place = {
+		["2753915549"] = "TravelMain",
+		["4442272183"] = "TravelDressrosa",
+		["7449423635"] = "TravelZou",
+	},
+	place_id = tostring(game.PlaceId),
+	job_id = game.JobId,
+	sea_by_place = {
+		["2753915549"] = "First Sea",
+		["4442272183"] = "Second Sea",
+		["7449423635"] = "Third Sea",
+	},
+	width = 560,
+	height = 448,
+	gutter = 24,
+	gap = 8,
+	row_height = 54,
+	tile_height = 58,
+	glide = TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+	category_by_id_type = {
+		PhysicalMoveset = "Physical",
+		Moveset = "Permanent",
+		Skin = "Skins",
+		Mutation = "Mutated",
+	},
+}
+
+local Theme = {
+	base = rgb(11, 12, 18),
+	lift = rgb(255, 255, 255),
+	text = rgb(240, 242, 250),
+	sub = rgb(146, 152, 172),
+	faint = rgb(92, 98, 120),
+	accent = rgb(122, 162, 255),
+	accent_edge = rgb(126, 224, 236),
+	warn = rgb(242, 139, 130),
+	surface = 0.945,
+	surface_hover = 0.9,
+	edge = 0.86,
+	edge_hover = 0.62,
+}
+
+local FONT = Enum.Font.Gotham
+local FONT_MED = Enum.Font.GothamMedium
+local FONT_BOLD = Enum.Font.GothamBold
+
+local LEFT = Enum.TextXAlignment.Left
+local AUTO_Y = Enum.AutomaticSize.Y
+local MB1 = Enum.UserInputType.MouseButton1
+local TOUCH = Enum.UserInputType.Touch
+local MOVE = Enum.UserInputType.MouseMovement
+
+--[[ state ]]
+
+local State = {
+	receiver_id = nil,
+	traders = {},
+	trader = nil,
+	busy = false,
+	start_locked = false,
+	pending = {},
+	next_teleport = 0,
+	resuming = false,
+	seated = false,
+	seat = nil,
+	trading = false,
+	avatars = {},
+	item_by_key = {},
+	tiles = {},
+	rows = {},
+	humanoid = nil,
+	running = true,
+}
+
+local spawned_character = Services.local_player.Character
+State.humanoid = spawned_character and spawned_character:FindFirstChildOfClass("Humanoid")
+
+Services.local_player.CharacterAdded:Connect(function(character)
+	State.humanoid = character:WaitForChild("Humanoid")
+end)
+
+--[[ envelope ]]
+
+local envelope = {}
+
+do
+	local bxor, band, lrotate, rshift = bit32.bxor, bit32.band, bit32.lrotate, bit32.rshift
+	local byte, char, sub, rep, concat = string.byte, string.char, string.sub, string.rep, table.concat
+
+	local base64_alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	local sigma = { 0x61707865, 0x3320646e, 0x79622d32, 0x6b206574 }
+
+	--base64
+
+	local base64_value = {}
+	for i = 1, 64 do
+		base64_value[byte(base64_alphabet, i)] = i - 1
+	end
+
+	local function base64_encode(raw)
+		local n = #raw
+		local out = table.create((n + 2) // 3)
+		local pos = 1
+
+		while pos + 2 <= n do
+			local a, b, c = byte(raw, pos, pos + 2)
+			local v = a * 65536 + b * 256 + c
+			out[#out + 1] = sub(base64_alphabet, rshift(v, 18) + 1, rshift(v, 18) + 1)
+				.. sub(base64_alphabet, band(rshift(v, 12), 63) + 1, band(rshift(v, 12), 63) + 1)
+				.. sub(base64_alphabet, band(rshift(v, 6), 63) + 1, band(rshift(v, 6), 63) + 1)
+				.. sub(base64_alphabet, band(v, 63) + 1, band(v, 63) + 1)
+			pos += 3
+		end
+
+		local left = n - pos + 1
+
+		if left == 1 then
+			local a = byte(raw, pos)
+			local v = a * 16
+			out[#out + 1] = sub(base64_alphabet, rshift(a, 2) + 1, rshift(a, 2) + 1)
+				.. sub(base64_alphabet, band(v, 63) + 1, band(v, 63) + 1)
+				.. "=="
+		elseif left == 2 then
+			local a, b = byte(raw, pos, pos + 1)
+			local v = a * 1024 + b * 4
+			out[#out + 1] = sub(base64_alphabet, rshift(a, 2) + 1, rshift(a, 2) + 1)
+				.. sub(base64_alphabet, band(rshift(v, 6), 63) + 1, band(rshift(v, 6), 63) + 1)
+				.. sub(base64_alphabet, band(v, 63) + 1, band(v, 63) + 1)
+				.. "="
+		end
+
+		return concat(out)
+	end
+
+	local function base64_decode(text)
+		local out = {}
+		local acc, bits = 0, 0
+
+		for i = 1, #text do
+			local v = base64_value[byte(text, i)]
+			if v then
+				acc = acc * 64 + v
+				bits += 6
+				if bits >= 8 then
+					bits -= 8
+					local shift = 2 ^ bits
+					local b = acc // shift
+					out[#out + 1] = char(b)
+					acc -= b * shift
+				end
+			end
+		end
+
+		return concat(out)
+	end
+
+	--chacha20
+
+	local function quarter(s, a, b, c, d)
+		s[a] = band(s[a] + s[b], 0xffffffff)
+		s[d] = lrotate(bxor(s[d], s[a]), 16)
+		s[c] = band(s[c] + s[d], 0xffffffff)
+		s[b] = lrotate(bxor(s[b], s[c]), 12)
+		s[a] = band(s[a] + s[b], 0xffffffff)
+		s[d] = lrotate(bxor(s[d], s[a]), 8)
+		s[c] = band(s[c] + s[d], 0xffffffff)
+		s[b] = lrotate(bxor(s[b], s[c]), 7)
+	end
+
+	local function rounds(s)
+		for _ = 1, 10 do
+			quarter(s, 1, 5, 9, 13)
+			quarter(s, 2, 6, 10, 14)
+			quarter(s, 3, 7, 11, 15)
+			quarter(s, 4, 8, 12, 16)
+			quarter(s, 1, 6, 11, 16)
+			quarter(s, 2, 7, 12, 13)
+			quarter(s, 3, 8, 9, 14)
+			quarter(s, 4, 5, 10, 15)
+		end
+	end
+
+	local function words(raw, offset, count)
+		local out = table.create(count)
+		for i = 1, count do
+			local a, b, c, d = byte(raw, offset + (i - 1) * 4, offset + (i - 1) * 4 + 3)
+			out[i] = a + b * 256 + c * 65536 + d * 16777216
+		end
+		return out
+	end
+
+	local function block(key_words, counter, nonce_words)
+		local s = table.create(16)
+		s[1], s[2], s[3], s[4] = sigma[1], sigma[2], sigma[3], sigma[4]
+		for i = 1, 8 do
+			s[4 + i] = key_words[i]
+		end
+		s[13] = counter
+		s[14], s[15], s[16] = nonce_words[1], nonce_words[2], nonce_words[3]
+
+		local work = table.move(s, 1, 16, 1, table.create(16))
+		rounds(work)
+
+		local out = table.create(64)
+		for i = 1, 16 do
+			local v = band(work[i] + s[i], 0xffffffff)
+			local j = (i - 1) * 4
+			out[j + 1] = char(band(v, 255))
+			out[j + 2] = char(band(rshift(v, 8), 255))
+			out[j + 3] = char(band(rshift(v, 16), 255))
+			out[j + 4] = char(band(rshift(v, 24), 255))
+		end
+
+		return concat(out)
+	end
+
+	local function hchacha20(key_words, nonce16)
+		local s = table.create(16)
+		s[1], s[2], s[3], s[4] = sigma[1], sigma[2], sigma[3], sigma[4]
+		for i = 1, 8 do
+			s[4 + i] = key_words[i]
+		end
+		local n = words(nonce16, 1, 4)
+		s[13], s[14], s[15], s[16] = n[1], n[2], n[3], n[4]
+
+		rounds(s)
+
+		local out = table.create(8)
+		out[1], out[2], out[3], out[4] = s[1], s[2], s[3], s[4]
+		out[5], out[6], out[7], out[8] = s[13], s[14], s[15], s[16]
+		return out
+	end
+
+	local function chacha20_xor(key_words, counter, nonce_words, text)
+		local n = #text
+		if n == 0 then
+			return ""
+		end
+
+		local out = table.create((n + 63) // 64)
+		local pos = 1
+
+		while pos <= n do
+			local stream = block(key_words, counter, nonce_words)
+			local take = n - pos + 1
+			if take > 64 then
+				take = 64
+			end
+
+			local piece = table.create(take)
+			for i = 1, take do
+				piece[i] = char(bxor(byte(text, pos + i - 1), byte(stream, i)))
+			end
+
+			out[#out + 1] = concat(piece)
+			pos += take
+			counter += 1
+		end
+
+		return concat(out)
+	end
+
+	--poly1305
+
+	local function poly1305(message, key)
+		local r = table.create(10)
+		local h = table.create(10, 0)
+
+		local clamped = {}
+		for i = 1, 16 do
+			clamped[i] = byte(key, i)
+		end
+		clamped[4] = band(clamped[4], 15)
+		clamped[8] = band(clamped[8], 15)
+		clamped[12] = band(clamped[12], 15)
+		clamped[16] = band(clamped[16], 15)
+		clamped[5] = band(clamped[5], 252)
+		clamped[9] = band(clamped[9], 252)
+		clamped[13] = band(clamped[13], 252)
+
+		local acc, bits, slot = 0, 0, 1
+		for i = 1, 16 do
+			acc += clamped[i] * 2 ^ bits
+			bits += 8
+			while bits >= 13 do
+				local low = acc % 8192
+				r[slot] = low
+				slot += 1
+				acc = (acc - low) / 8192
+				bits -= 13
+			end
+		end
+		r[slot] = acc
+		for i = slot + 1, 10 do
+			r[i] = 0
+		end
+
+		local blocks = (#message + 15) // 16
+		local product = table.create(20)
+
+		for b = 1, blocks do
+			local start = (b - 1) * 16 + 1
+			local stop = start + 15
+			if stop > #message then
+				stop = #message
+			end
+
+			local n_acc, n_bits, n_slot = 0, 0, 1
+			local limbs = table.create(10, 0)
+
+			for i = start, stop do
+				n_acc += byte(message, i) * 2 ^ n_bits
+				n_bits += 8
+				while n_bits >= 13 do
+					local low = n_acc % 8192
+					limbs[n_slot] = low
+					n_slot += 1
+					n_acc = (n_acc - low) / 8192
+					n_bits -= 13
+				end
+			end
+
+			local pad_bit = 8 * (stop - start + 1)
+			n_acc += 2 ^ (pad_bit - (n_slot - 1) * 13 - n_bits) * 2 ^ n_bits
+			while n_slot <= 10 do
+				local low = n_acc % 8192
+				limbs[n_slot] = low
+				n_slot += 1
+				n_acc = (n_acc - low) / 8192
+			end
+
+			for i = 1, 10 do
+				h[i] += limbs[i]
+			end
+
+			for i = 1, 20 do
+				product[i] = 0
+			end
+			for i = 1, 10 do
+				local hv = h[i]
+				if hv ~= 0 then
+					for j = 1, 10 do
+						product[i + j - 1] += hv * r[j]
+					end
+				end
+			end
+
+			for i = 1, 10 do
+				h[i] = product[i] + product[i + 10] * 5
+			end
+
+			local carry = 0
+			for i = 1, 10 do
+				local v = h[i] + carry
+				local low = v % 8192
+				h[i] = low
+				carry = (v - low) / 8192
+			end
+			h[1] += carry * 5
+
+			carry = 0
+			for i = 1, 10 do
+				local v = h[i] + carry
+				local low = v % 8192
+				h[i] = low
+				carry = (v - low) / 8192
+			end
+			h[1] += carry * 5
+		end
+
+		local carry = 0
+		for i = 1, 10 do
+			local v = h[i] + carry
+			local low = v % 8192
+			h[i] = low
+			carry = (v - low) / 8192
+		end
+		h[1] += carry * 5
+
+		local g = table.create(10)
+		carry = 5
+		for i = 1, 10 do
+			local v = h[i] + carry
+			local low = v % 8192
+			g[i] = low
+			carry = (v - low) / 8192
+		end
+
+		local final = carry ~= 0 and g or h
+
+		local out = table.create(16)
+		local value, have = 0, 0
+		local index = 1
+
+		for i = 1, 10 do
+			value += final[i] * 2 ^ have
+			have += 13
+			while have >= 8 and index <= 16 do
+				local low = value % 256
+				out[index] = low
+				index += 1
+				value = (value - low) / 256
+				have -= 8
+			end
+		end
+		while index <= 16 do
+			out[index] = 0
+			index += 1
+		end
+
+		local s_carry = 0
+		local tag = table.create(16)
+		for i = 1, 16 do
+			local v = out[i] + byte(key, 16 + i) + s_carry
+			tag[i] = char(band(v, 255))
+			s_carry = rshift(v, 8)
+		end
+
+		return concat(tag)
+	end
+
+	local function pad16(n)
+		local left = n % 16
+		return left == 0 and "" or rep("\0", 16 - left)
+	end
+
+	local function le64(n)
+		local out = table.create(8)
+		for i = 1, 8 do
+			out[i] = char(n % 256)
+			n = n // 256
+		end
+		return concat(out)
+	end
+
+	local function derive(key, nonce)
+		local sub_key = hchacha20(words(key, 1, 8), sub(nonce, 1, 16))
+		local tail = sub(nonce, 17, 24)
+
+		local nonce_words = {
+			0,
+			byte(tail, 1) + byte(tail, 2) * 256 + byte(tail, 3) * 65536 + byte(tail, 4) * 16777216,
+			byte(tail, 5) + byte(tail, 6) * 256 + byte(tail, 7) * 65536 + byte(tail, 8) * 16777216,
+		}
+
+		return sub_key, nonce_words, sub(block(sub_key, 0, nonce_words), 1, 32)
+	end
+
+	local function mac(aad, ciphertext, one_time)
+		return poly1305(
+			concat({ aad, pad16(#aad), ciphertext, pad16(#ciphertext), le64(#aad), le64(#ciphertext) }),
+			one_time
+		)
+	end
+
+	--x25519
+	
+	local bor = bit32.bor
+	
+	local function field(init)
+		local r = table.create(16)
+	
+		for i = 0, 15 do
+			r[i] = 0
+		end
+	
+		if init then
+			for i = 0, #init - 1 do
+				r[i] = init[i + 1]
+			end
+		end
+	
+		return r
+	end
+	
+	local a24 = field({ 0xdb41, 1 })
+	
+	local function carry(o)
+		local c = 1
+	
+		for i = 0, 15 do
+			local v = o[i] + c + 65535
+			c = v // 65536
+			o[i] = v - c * 65536
+		end
+	
+		o[0] += c - 1 + 37 * (c - 1)
+	end
+	
+	local function add(o, a, b)
+		for i = 0, 15 do
+			o[i] = a[i] + b[i]
+		end
+	end
+	
+	local function fe_sub(o, a, b)
+		for i = 0, 15 do
+			o[i] = a[i] - b[i]
+		end
+	end
+	
+	local function mul(o, a, b)
+		local t = table.create(31)
+	
+		for i = 0, 30 do
+			t[i] = 0
+		end
+	
+		for i = 0, 15 do
+			local ai = a[i]
+	
+			for j = 0, 15 do
+				t[i + j] += ai * b[j]
+			end
+		end
+	
+		for i = 0, 14 do
+			t[i] += 38 * t[i + 16]
+		end
+	
+		for i = 0, 15 do
+			o[i] = t[i]
+		end
+	
+		carry(o)
+		carry(o)
+	end
+	
+	local function square(o, a)
+		mul(o, a, a)
+	end
+	
+	local function swap(p, q, bit)
+		if bit ~= 1 then
+			return
+		end
+	
+		for i = 0, 15 do
+			p[i], q[i] = q[i], p[i]
+		end
+	end
+	
+	local function invert(o, i)
+		local c = field()
+	
+		for a = 0, 15 do
+			c[a] = i[a]
+		end
+	
+		for a = 253, 0, -1 do
+			square(c, c)
+	
+			if a ~= 2 and a ~= 4 then
+				mul(c, c, i)
+			end
+		end
+	
+		for a = 0, 15 do
+			o[a] = c[a]
+		end
+	end
+	
+	local function unpack_field(o, n)
+		for i = 0, 15 do
+			o[i] = byte(n, 2 * i + 1) + byte(n, 2 * i + 2) * 256
+		end
+	
+		o[15] = band(o[15], 0x7fff)
+	end
+	
+	local function pack_field(n)
+		local m, t = field(), field()
+	
+		for i = 0, 15 do
+			t[i] = n[i]
+		end
+	
+		carry(t)
+		carry(t)
+		carry(t)
+	
+		for _ = 1, 2 do
+			m[0] = t[0] - 0xffed
+	
+			for i = 1, 14 do
+				m[i] = t[i] - 0xffff - ((m[i - 1] // 65536) % 2)
+				m[i - 1] = m[i - 1] % 65536
+			end
+	
+			m[15] = t[15] - 0x7fff - ((m[14] // 65536) % 2)
+	
+			local b = (m[15] // 65536) % 2
+			m[14] = m[14] % 65536
+	
+			swap(t, m, 1 - b)
+		end
+	
+		local out = table.create(32)
+	
+		for i = 0, 15 do
+			out[2 * i + 1] = char(band(t[i], 0xff))
+			out[2 * i + 2] = char(band(rshift(t[i], 8), 0xff))
+		end
+	
+		return concat(out)
+	end
+	
+	local function scalarmult(scalar, point)
+		local z = table.create(32)
+	
+		for i = 1, 31 do
+			z[i] = byte(scalar, i)
+		end
+	
+		z[32] = bor(band(byte(scalar, 32), 127), 64)
+		z[1] = band(z[1], 248)
+	
+		local x = field()
+		unpack_field(x, point)
+	
+		local a, b, c, d, e, f = field(), field(), field(), field(), field(), field()
+	
+		for i = 0, 15 do
+			b[i] = x[i]
+		end
+	
+		a[0] = 1
+		d[0] = 1
+	
+		for i = 254, 0, -1 do
+			local r = band(rshift(z[(i // 8) + 1], i % 8), 1)
+	
+			swap(a, b, r)
+			swap(c, d, r)
+			add(e, a, c)
+			fe_sub(a, a, c)
+			add(c, b, d)
+			fe_sub(b, b, d)
+			square(d, e)
+			square(f, a)
+			mul(a, c, a)
+			mul(c, b, e)
+			add(e, a, c)
+			fe_sub(a, a, c)
+			square(b, a)
+			fe_sub(c, d, f)
+			mul(a, c, a24)
+			add(a, a, d)
+			mul(c, c, a)
+			mul(a, d, f)
+			mul(d, b, x)
+			square(b, e)
+			swap(a, b, r)
+			swap(c, d, r)
+		end
+	
+		invert(c, c)
+		mul(a, a, c)
+	
+		return pack_field(a)
+	end
+	
+	local base_point = "\9" .. string.rep("\0", 31)
+	
+	--session
+
+	local function stream_key(key, label)
+		local nonce = label .. rep("\0", 24 - #label)
+		local sub_key = hchacha20(words(key, 1, 8), sub(nonce, 1, 16))
+		local tail = sub(nonce, 17, 24)
+
+		local nonce_words = {
+			0,
+			byte(tail, 1) + byte(tail, 2) * 256 + byte(tail, 3) * 65536 + byte(tail, 4) * 16777216,
+			byte(tail, 5) + byte(tail, 6) * 256 + byte(tail, 7) * 65536 + byte(tail, 8) * 16777216,
+		}
+
+		return chacha20_xor(sub_key, 0, nonce_words, rep("\0", 32))
+	end
+
+	function envelope.session(server_public_base64)
+		local secret = crypt.random(32)
+		local shared = scalarmult(secret, base64_decode(server_public_base64))
+
+		return {
+			public_key = base64_encode(scalarmult(secret, base_point)),
+			up = stream_key(shared, "nil-up"),
+			down = stream_key(shared, "nil-down"),
+		}
+	end
+
+	function envelope.seal(key, aad, plaintext, nonce)
+		local sub_key, nonce_words, one_time = derive(key, nonce)
+		local ciphertext = chacha20_xor(sub_key, 1, nonce_words, plaintext)
+
+		return base64_encode(nonce .. ciphertext .. mac(aad, ciphertext, one_time))
+	end
+
+	function envelope.unseal(key, aad, wire)
+		local raw = base64_decode(wire)
+
+		if #raw <= 40 then
+			return nil
+		end
+
+		local nonce = sub(raw, 1, 24)
+		local ciphertext = sub(raw, 25, #raw - 16)
+		local sub_key, nonce_words, one_time = derive(key, nonce)
+
+		if mac(aad, ciphertext, one_time) ~= sub(raw, #raw - 15) then
+			return nil
+		end
+
+		return chacha20_xor(sub_key, 1, nonce_words, ciphertext)
+	end
+
+end
+
+--[[ helpers ]]
+
+local function create(class, props, children)
+	local instance = Instance.new(class)
+	local parent
+
+	for key, value in props do
+		if key == "Parent" then
+			parent = value
+		else
+			instance[key] = value
+		end
+	end
+
+	if children then
+		for _, child in children do
+			child.Parent = instance
+		end
+	end
+
+	instance.Parent = parent
+
+	return instance
+end
+
+local function corner(radius)
+	return create("UICorner", { CornerRadius = UDim.new(0, radius or 8) })
+end
+
+local function edge(transparency)
+	return create("UIStroke", {
+		Color = Theme.lift,
+		Transparency = transparency or Theme.edge,
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+	})
+end
+
+local function sheen(rotation, top, bottom)
+	return create("UIGradient", {
+		Rotation = rotation or 90,
+		Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, top or 0.4),
+			NumberSequenceKeypoint.new(1, bottom or 1),
+		}),
+	})
+end
+
+local function pad(top, right, bottom, left)
+	return create("UIPadding", {
+		PaddingTop = UDim.new(0, top),
+		PaddingRight = UDim.new(0, right or top),
+		PaddingBottom = UDim.new(0, bottom or top),
+		PaddingLeft = UDim.new(0, left or right or top),
+	})
+end
+
+local function list(padding)
+	return create("UIListLayout", {
+		Padding = UDim.new(0, padding or Constants.gap),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+	})
+end
+
+local function text(props)
+	local base = {
+		BackgroundTransparency = 1,
+		Font = FONT_MED,
+		TextSize = 13,
+		TextXAlignment = LEFT,
+		TextColor3 = Theme.text,
+		Text = "",
+	}
+
+	for key, value in props do
+		base[key] = value
+	end
+
+	return create("TextLabel", base)
+end
+
+local function cached_icon()
+	if not isfile(Constants.icon_file) then
+		local fetched, data = pcall(game.HttpGet, game, Constants.icon_url)
+
+		if not fetched or type(data) ~= "string" or #data == 0 then
+			return nil
+		end
+
+		writefile(Constants.icon_file, data)
+	end
+
+	local loaded, asset = pcall(getcustomasset, Constants.icon_file)
+
+	return loaded and asset or nil
+end
+
+local function glide(object, props)
+	Services.tween_service:Create(object, Constants.glide, props):Play()
+end
+
+local function surface(props, children)
+	local kids = { corner(props.CornerRadius or 10), edge() }
+
+	if children then
+		for _, child in children do
+			kids[#kids + 1] = child
+		end
+	end
+
+	local frame = create("Frame", {
+		BackgroundColor3 = Theme.lift,
+		BackgroundTransparency = Theme.surface,
+		BorderSizePixel = 0,
+		Size = props.Size,
+		Position = props.Position,
+		LayoutOrder = props.LayoutOrder,
+		Visible = props.Visible,
+		Parent = props.Parent,
+	}, kids)
+
+	return frame
+end
+
+local function hitbox(parent)
+	return create("TextButton", {
+		BackgroundTransparency = 1,
+		Size = UDim2.fromScale(1, 1),
+		Text = "",
+		AutoButtonColor = false,
+		ZIndex = 5,
+		Parent = parent,
+	})
+end
+
+local function lift(frame, press)
+	local line = frame:FindFirstChildOfClass("UIStroke")
+
+	press.MouseEnter:Connect(function()
+		glide(frame, { BackgroundTransparency = Theme.surface_hover })
+
+		if line then
+			glide(line, { Transparency = Theme.edge_hover })
+		end
+	end)
+
+	press.MouseLeave:Connect(function()
+		glide(frame, { BackgroundTransparency = Theme.surface })
+
+		if line then
+			glide(line, { Transparency = Theme.edge })
+		end
+	end)
+end
+
+local function button(label, props, tone)
+	local filled = tone == "accent"
+	local ghost = tone == "ghost"
+
+	local frame = create("Frame", {
+		BackgroundColor3 = filled and Theme.accent or (ghost and Theme.accent or Theme.lift),
+		BackgroundTransparency = filled and 0 or (ghost and 0.88 or Theme.surface),
+		BorderSizePixel = 0,
+		Size = props.Size,
+		Position = props.Position,
+		LayoutOrder = props.LayoutOrder,
+		Parent = props.Parent,
+	}, {
+		corner(props.CornerRadius or 7),
+		create("UIStroke", {
+			Color = ghost and Theme.accent or Theme.lift,
+			Transparency = filled and 1 or (ghost and 0.55 or Theme.edge),
+			ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+		}),
+		text({
+			Size = UDim2.fromScale(1, 1),
+			Font = filled and FONT_BOLD or FONT_MED,
+			TextSize = 11,
+			Text = label,
+			TextColor3 = filled and Theme.base
+				or (ghost and Theme.accent or (tone == "warn" and Theme.warn or Theme.text)),
+			TextXAlignment = Enum.TextXAlignment.Center,
+		}),
+	})
+
+	if filled then
+		create("UIGradient", {
+			Color = ColorSequence.new(Theme.accent, Theme.accent_edge),
+			Rotation = 12,
+			Parent = frame,
+		})
+	end
+
+	local press = hitbox(frame)
+
+	if filled then
+		press.MouseEnter:Connect(function()
+			glide(frame, { BackgroundTransparency = 0.12 })
+		end)
+
+		press.MouseLeave:Connect(function()
+			glide(frame, { BackgroundTransparency = 0 })
+		end)
+	elseif ghost then
+		local line = frame:FindFirstChildOfClass("UIStroke")
+		local label_text = frame:FindFirstChildOfClass("TextLabel")
+
+		press.MouseEnter:Connect(function()
+			glide(frame, { BackgroundTransparency = 0.24 })
+			glide(line, { Transparency = 0.2 })
+			glide(label_text, { TextColor3 = Theme.text })
+		end)
+
+		press.MouseLeave:Connect(function()
+			glide(frame, { BackgroundTransparency = 0.88 })
+			glide(line, { Transparency = 0.55 })
+			glide(label_text, { TextColor3 = Theme.accent })
+		end)
+	else
+		lift(frame, press)
+	end
+
+	return frame, press
+end
+
+local function token_key(category, item_name)
+	return category:lower() .. "|" .. (item_name:lower():gsub("[-_]+", " "):gsub("%s+", " "):match("^%s*(.-)%s*$"))
+end
+
+local function split_token(token)
+	local category, name = token:match("^([^-]+)-(.+)$")
+
+	if not category then
+		return nil
+	end
+
+	return category, (name:gsub("[-_]+", " "))
+end
+
+local function money(cents)
+	local whole = math.floor((cents or 0) / 100)
+	local pennies = (cents or 0) % 100
+	local grouped = tostring(whole)
+
+	while true do
+		local swapped
+		grouped, swapped = grouped:gsub("^(%-?%d+)(%d%d%d)", "%1,%2")
+
+		if swapped == 0 then
+			break
+		end
+	end
+
+	return string.format("$%s.%02d", grouped, pennies)
+end
+
+local function apply_avatar(image, username)
+	local cached = State.avatars[username]
+
+	if cached then
+		image.Image = cached
+		return
+	end
+
+	task.spawn(function()
+		local ok, user_id = pcall(Services.players.GetUserIdFromNameAsync, Services.players, username)
+
+		if not ok then
+			return
+		end
+
+		local fetched, content = pcall(
+			Services.players.GetUserThumbnailAsync,
+			Services.players,
+			user_id,
+			Enum.ThumbnailType.HeadShot,
+			Enum.ThumbnailSize.Size150x150
+		)
+
+		if fetched and content then
+			State.avatars[username] = content
+
+			if image.Parent then
+				image.Image = content
+			end
+		end
+	end)
+end
+
+--[[ api ]]
+
+local session = envelope.session(Constants.server_key)
+
+local function api(method, path, payload)
+	local body
+
+	if payload then
+		body = envelope.seal(session.up, secret_key, Services.http_service:JSONEncode(payload), crypt.random(24))
+	end
+
+	local sent, response = pcall(request, {
+		Url = Constants.api_base .. path,
+		Method = method,
+		Headers = {
+			["x-receiver-key"] = secret_key,
+			["x-session-key"] = session.public_key,
+			["Content-Type"] = "text/plain",
+		},
+		Body = body,
+	})
+
+	if not sent or type(response) ~= "table" or type(response.StatusCode) ~= "number" then
+		return nil, 0
+	end
+
+	local plaintext = envelope.unseal(session.down, secret_key, response.Body or "")
+
+	if not plaintext then
+		return nil, response.StatusCode
+	end
+
+	local ok, decoded = pcall(Services.http_service.JSONDecode, Services.http_service, plaintext)
+
+	if not ok or type(decoded) ~= "table" then
+		return nil, response.StatusCode
+	end
+
+	return decoded, response.StatusCode
+end
+
+--[[ interface ]]
+
+--catalog
+
+local function index_item(category, name, item_id)
+	if not name then
+		return
+	end
+
+	local key = token_key(category, name)
+
+	if not State.item_by_key[key] then
+		State.item_by_key[key] = item_id
+	end
+end
+
+local function index_sided(category, source, item_id)
+	local base, side = source:match("^(.-)%s*%((%a+)%)$")
+
+	if base then
+		index_item(category, side .. " " .. base, item_id)
+	end
+end
+
+for _, config in Module.item_config.dumpItems() do
+	local category = Constants.category_by_id_type[config.Index.IdType]
+
+	if category then
+		local display = config.Display
+		local item_id = config.Index.ItemId
+
+		index_item(category, display.Name or config.Index.StorageKey, item_id)
+
+		if display.Name then
+			index_sided(category, display.Name, item_id)
+		end
+
+		if display.Title then
+			local skin, fruit = display.Title:match("^(.-)%s*<(.+)>$")
+
+			if skin then
+				fruit = (fruit:gsub("%s*%((%a+)%)$", " %1"))
+				index_item(category, skin .. " " .. fruit, item_id)
+				index_item(category, fruit .. " " .. skin, item_id)
+
+				local base, side = fruit:match("^(.-)%s+(%a+)$")
+
+				if base then
+					index_item(category, side .. " " .. base .. " " .. skin, item_id)
+				end
+			else
+				index_item(category, (display.Title:gsub("[<>]", "")), item_id)
+				index_sided(category, display.Title, item_id)
+			end
+		end
+	end
+end
+
+--layout
+
+local Gui = {}
+
+local function build()
+	local gutter = Constants.gutter
+
+	Gui.screen = create("ScreenGui", {
+		Name = "nil_receiver",
+		ResetOnSpawn = false,
+		IgnoreGuiInset = true,
+		ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+		DisplayOrder = 9999,
+		Parent = Services.local_player:WaitForChild("PlayerGui"),
+	})
+
+	Gui.badge = create("ImageLabel", {
+		BackgroundColor3 = Theme.base,
+		BorderSizePixel = 0,
+		Size = UDim2.fromOffset(30, 30),
+		Position = UDim2.fromOffset(0, 12),
+		Image = cached_icon() or "",
+		ScaleType = Enum.ScaleType.Fit,
+	}, { corner(9), edge(0.82) })
+
+	Gui.title = text({
+		Font = FONT_BOLD,
+		TextSize = 15,
+		Text = "Project Nil",
+		Size = UDim2.new(1, -160, 0, 17),
+		Position = UDim2.fromOffset(42, 12),
+	})
+
+	Gui.subtitle = text({
+		Font = FONT,
+		TextSize = 11,
+		TextColor3 = Theme.faint,
+		Text = "connecting",
+		Size = UDim2.new(1, -160, 0, 13),
+		Position = UDim2.fromOffset(42, 29),
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	})
+
+	Gui.close = surface({
+		Size = UDim2.fromOffset(28, 28),
+		Position = UDim2.new(1, -28, 0, 13),
+		CornerRadius = 9,
+	}, {
+		create("ImageLabel", {
+			BackgroundTransparency = 1,
+			Size = UDim2.fromOffset(12, 12),
+			Position = UDim2.fromOffset(8, 8),
+			Image = "rbxassetid://10747384394",
+			ImageColor3 = Theme.sub,
+			ScaleType = Enum.ScaleType.Fit,
+		}),
+	})
+
+	Gui.close_press = hitbox(Gui.close)
+	lift(Gui.close, Gui.close_press)
+
+	Gui.header = create("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, -gutter * 2, 0, 54),
+		Position = UDim2.fromOffset(gutter, 0),
+	}, { Gui.badge, Gui.title, Gui.subtitle, Gui.close })
+
+	Gui.rows = create("ScrollingFrame", {
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		Size = UDim2.new(1, 4, 1, -26),
+		Position = UDim2.fromOffset(-2, 28),
+		ScrollBarThickness = 0,
+		ScrollingDirection = Enum.ScrollingDirection.Y,
+		CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = AUTO_Y,
+	}, { list(), pad(2) })
+
+	Gui.rows_layout = Gui.rows:FindFirstChildOfClass("UIListLayout")
+
+	Gui.empty = text({
+		Font = FONT,
+		TextSize = 12,
+		TextColor3 = Theme.faint,
+		Text = "No traders waiting",
+		Size = UDim2.new(1, 0, 0, 16),
+		Position = UDim2.fromOffset(0, 74),
+		TextXAlignment = Enum.TextXAlignment.Center,
+		Visible = false,
+	})
+
+	Gui.list_panel = create("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.fromScale(1, 1),
+	}, {
+		text({
+			Font = FONT_MED,
+			TextSize = 10,
+			TextColor3 = Theme.faint,
+			Text = "Waiting",
+			Size = UDim2.new(1, 0, 0, 12),
+		}),
+		Gui.rows,
+		Gui.empty,
+	})
+
+	Gui.back, Gui.back_press = button("Back", { Size = UDim2.fromOffset(54, 28), Position = UDim2.new() })
+
+	Gui.avatar = create("ImageLabel", {
+		BackgroundColor3 = Theme.lift,
+		BackgroundTransparency = Theme.surface,
+		BorderSizePixel = 0,
+		Size = UDim2.fromOffset(30, 30),
+		Position = UDim2.fromOffset(66, -1),
+	}, { corner(15), edge() })
+
+	Gui.seller = text({
+		Font = FONT_BOLD,
+		TextSize = 13,
+		Size = UDim2.new(1, -248, 0, 15),
+		Position = UDim2.fromOffset(104, 0),
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	})
+
+	Gui.status = text({
+		Font = FONT,
+		TextSize = 11,
+		TextColor3 = Theme.sub,
+		Size = UDim2.new(1, -248, 0, 13),
+		Position = UDim2.fromOffset(104, 15),
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	})
+
+	Gui.start, Gui.start_press = button("Start trade", {
+		Size = UDim2.fromOffset(104, 28),
+		Position = UDim2.new(1, -104, 0, 0),
+	}, "ghost")
+
+	Gui.start_label = Gui.start:FindFirstChildOfClass("TextLabel")
+
+	Gui.accept, Gui.accept_press = button("Accept", {
+		Size = UDim2.fromOffset(74, 28),
+		Position = UDim2.new(1, -144, 0, 0),
+	}, "ghost")
+
+	Gui.deny, Gui.deny_press = button("Deny", {
+		Size = UDim2.fromOffset(64, 28),
+		Position = UDim2.new(1, -64, 0, 0),
+	}, "warn")
+
+	Gui.accept.Visible = false
+	Gui.deny.Visible = false
+
+	Gui.tiles = create("ScrollingFrame", {
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		Size = UDim2.new(1, 4, 1, -40),
+		Position = UDim2.fromOffset(-2, 42),
+		ScrollBarThickness = 0,
+		ScrollingDirection = Enum.ScrollingDirection.Y,
+		CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = AUTO_Y,
+	}, { list(), pad(2) })
+
+	Gui.tiles_layout = Gui.tiles:FindFirstChildOfClass("UIListLayout")
+
+	Gui.control_panel = create("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.fromScale(1, 1),
+		Visible = false,
+	}, { Gui.back, Gui.avatar, Gui.seller, Gui.status, Gui.start, Gui.accept, Gui.deny, Gui.tiles })
+
+	Gui.body = create("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, -gutter * 2, 1, -54 - gutter),
+		Position = UDim2.fromOffset(gutter, 54),
+	}, { Gui.list_panel, Gui.control_panel })
+
+	Gui.root = create("Frame", {
+		BackgroundColor3 = Theme.base,
+		BackgroundTransparency = 0.06,
+		BorderSizePixel = 0,
+		Size = UDim2.fromOffset(Constants.width, Constants.height),
+		Position = UDim2.new(0.5, -Constants.width // 2, 0.5, -Constants.height // 2),
+		Parent = Gui.screen,
+	}, {
+		corner(14),
+		create("UIStroke", {
+			Color = Theme.lift,
+			Transparency = 0.8,
+			ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+		}, { sheen(90, 0.55, 0.95) }),
+		create("Frame", {
+			BackgroundColor3 = Theme.lift,
+			BackgroundTransparency = 0.97,
+			BorderSizePixel = 0,
+			Size = UDim2.new(1, 0, 0, 160),
+		}, { corner(14), sheen(90, 0.3, 1) }),
+		create("Frame", {
+			BackgroundColor3 = Theme.lift,
+			BackgroundTransparency = 0.88,
+			BorderSizePixel = 0,
+			Size = UDim2.new(1, -gutter * 2, 0, 1),
+			Position = UDim2.fromOffset(gutter, 53),
+		}, { create("UIGradient", {
+			Transparency = NumberSequence.new({
+				NumberSequenceKeypoint.new(0, 1),
+				NumberSequenceKeypoint.new(0.5, 0),
+				NumberSequenceKeypoint.new(1, 1),
+			}),
+		}) }),
+		Gui.header,
+		Gui.body,
+	})
+
+	Gui.drag = hitbox(Gui.header)
+	Gui.drag.ZIndex = 1
+end
+
+local function fit()
+	local control = Gui.control_panel.Visible
+	local layout = control and Gui.tiles_layout or Gui.rows_layout
+	local offset = control and 44 or 30
+	local wanted = 54 + offset + layout.AbsoluteContentSize.Y + Constants.gutter
+	local height = math.clamp(wanted, 196, Constants.height)
+
+	glide(Gui.root, { Size = UDim2.fromOffset(Constants.width, height) })
+end
+
+local function draggable()
+	local dragging, origin, start
+
+	Gui.drag.InputBegan:Connect(function(input)
+		if input.UserInputType ~= MB1 and input.UserInputType ~= TOUCH then
+			return
+		end
+
+		dragging = true
+		origin = input.Position
+		start = Gui.root.Position
+	end)
+
+	Services.user_input_service.InputChanged:Connect(function(input)
+		if not dragging or (input.UserInputType ~= MOVE and input.UserInputType ~= TOUCH) then
+			return
+		end
+
+		local offset = input.Position - origin
+
+		Gui.root.Position =
+			UDim2.new(start.X.Scale, start.X.Offset + offset.X, start.Y.Scale, start.Y.Offset + offset.Y)
+	end)
+
+	Services.user_input_service.InputEnded:Connect(function(input)
+		if input.UserInputType == MB1 or input.UserInputType == TOUCH then
+			dragging = false
+		end
+	end)
+end
+
+--[[ seating ]]
+
+local function free_table()
+	local map = Services.workspace:FindFirstChild("Map")
+
+	if not map then
+		return nil
+	end
+
+	for _, island in map:GetChildren() do
+		for _, model in island:GetChildren() do
+			if model.Name == "TradeTable" then
+				local seats = {}
+				local open = true
+
+				for _, part in model:GetChildren() do
+					if part:IsA("Seat") then
+						seats[#seats + 1] = part
+
+						if part.Occupant or part.Disabled then
+							open = false
+						end
+					end
+				end
+
+				if open and #seats >= 2 then
+					return seats[1]
+				end
+			end
+		end
+	end
+
+	return nil
+end
+
+local function sit_on(seat)
+	local humanoid = State.humanoid
+
+	if not humanoid or humanoid.Health <= 0 then
+		return false
+	end
+
+	if humanoid.SeatPart == seat then
+		return true
+	end
+
+	if humanoid.SeatPart then
+		humanoid.Sit = false
+		task.wait(0.2)
+	end
+
+	pcall(seat.Sit, seat, humanoid)
+
+	local deadline = os.clock() + Constants.seat_timeout
+
+	while humanoid.SeatPart ~= seat and os.clock() < deadline do
+		task.wait(0.2)
+	end
+
+	return humanoid.SeatPart == seat
+end
+
+local function opposite_seat()
+	local humanoid = State.humanoid
+	local seat = humanoid and humanoid.SeatPart
+
+	if not seat or not seat.Parent then
+		return nil
+	end
+
+	for _, part in seat.Parent:GetChildren() do
+		if part ~= seat and part:IsA("Seat") then
+			return part
+		end
+	end
+
+	return nil
+end
+
+--[[ panels ]]
+
+local function set_status(message)
+	Gui.status.Text = message
+end
+
+local reset_fruit
+local sync_tiles
+
+local function send_command(action, fruit)
+	if not State.trader then
+		return false
+	end
+
+	local payload = { claim_token = State.trader.claim_token, action = action }
+
+	if fruit then
+		payload.fruit = fruit
+	end
+
+	local decoded, status = api("POST", "/api/receiver/commands", payload)
+
+	if status ~= 201 then
+		set_status(action .. " failed: " .. ((decoded and decoded.error) or tostring(status)))
+		return false
+	end
+
+	if fruit then
+		State.pending[fruit] = { action = action, started = os.clock(), cycles = 0 }
+		sync_tiles()
+	end
+
+	set_status(action .. " queued")
+
+	return true
+end
+
+--tiles
+
+local function tile_sub(item, category)
+	local parts = { category:lower(), money(item.value_usd_cents) }
+
+	if item.collected_count > 0 then
+		parts[#parts + 1] = item.collected_count .. "/" .. item.count .. " claimed"
+	end
+
+	if not item.wanted then
+		parts[#parts + 1] = "not wanted"
+	end
+
+	return table.concat(parts, "  ·  ")
+end
+
+local function build_tile(item, category, name, order)
+	local frame = surface({
+		Size = UDim2.new(1, 0, 0, Constants.tile_height),
+		LayoutOrder = order,
+		Parent = Gui.tiles,
+	})
+
+	local well = create("Frame", {
+		BackgroundColor3 = Theme.lift,
+		BackgroundTransparency = 0.93,
+		BorderSizePixel = 0,
+		Size = UDim2.fromOffset(38, 38),
+		Position = UDim2.fromOffset(10, 10),
+		Parent = frame,
+	}, { corner(9), edge(0.9) })
+
+	local icon = create("ImageLabel", {
+		BackgroundTransparency = 1,
+		Size = UDim2.fromOffset(30, 30),
+		Position = UDim2.fromOffset(4, 4),
+		ScaleType = Enum.ScaleType.Fit,
+		Parent = well,
+	})
+
+	local item_id = State.item_by_key[token_key(category, name)]
+	local entry = item_id and Module.item_config.tryGet(item_id)
+	local sprite = entry and entry.Display.Sprite
+
+	if sprite then
+		icon.Image = sprite.Image
+		icon.ImageRectOffset = sprite.ImageRectOffset
+		icon.ImageRectSize = sprite.ImageRectSize
+	end
+
+	local title = text({
+		TextSize = 13,
+		Size = UDim2.new(1, -290, 0, 15),
+		Position = UDim2.fromOffset(58, 12),
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		Parent = frame,
+	})
+
+	local subtitle = text({
+		Font = FONT,
+		TextSize = 11,
+		TextColor3 = Theme.sub,
+		Size = UDim2.new(1, -290, 0, 13),
+		Position = UDim2.fromOffset(58, 29),
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		Parent = frame,
+	})
+
+	local bar_track = create("Frame", {
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		ClipsDescendants = true,
+		Size = UDim2.new(1, -20, 0, 2),
+		Position = UDim2.new(0, 10, 1, -8),
+		Visible = false,
+		Parent = frame,
+	}, { corner(1) })
+
+	local bar = create("Frame", {
+		BackgroundColor3 = Theme.accent,
+		BackgroundTransparency = 0.2,
+		BorderSizePixel = 0,
+		Size = UDim2.fromScale(0.32, 1),
+		Parent = bar_track,
+	}, { corner(1) })
+
+	local permanent = category:lower() == "permanent"
+	local labels = { "Add", "Remove", "Reset" }
+	local actions = {}
+
+	for index, label in labels do
+		local locked = permanent and label == "Reset"
+		local tone = label == "Reset" and "warn" or nil
+
+		local control, press = button(label, {
+			Size = UDim2.fromOffset(64, 26),
+			Position = UDim2.new(1, -10 - (3 - index) * 70 - 64, 0, 16),
+			Parent = frame,
+		}, not locked and tone or nil)
+
+		actions[#actions + 1] = control
+		control.Visible = State.trading
+
+		if locked then
+			control:FindFirstChildOfClass("TextLabel").TextColor3 = Theme.faint
+
+			press.MouseButton1Click:Connect(function()
+				set_status("permanent fruits cannot be reset")
+			end)
+		elseif label == "Reset" then
+			press.MouseButton1Click:Connect(function()
+				task.spawn(reset_fruit, item.fruit)
+			end)
+		else
+			press.MouseButton1Click:Connect(function()
+				send_command(label:lower(), item.fruit)
+			end)
+		end
+	end
+
+	return {
+		frame = frame,
+		title = title,
+		subtitle = subtitle,
+		actions = actions,
+		bar_track = bar_track,
+		bar = bar,
+	}
+end
+
+function sync_tiles()
+	local items = State.trader and State.trader.items or {}
+	local seen = {}
+	local order = 0
+
+	for _, item in items do
+		local category, name = split_token(item.fruit)
+		local remaining = item.count - item.collected_count
+
+		if category and remaining > 0 then
+			order += 1
+			seen[item.fruit] = true
+
+			local tile = State.tiles[item.fruit]
+
+			if not tile then
+				tile = build_tile(item, category, name, order)
+				State.tiles[item.fruit] = tile
+			end
+
+			local pending = State.pending[item.fruit]
+
+			if pending then
+				if not pending.remaining then
+					pending.remaining = remaining
+				end
+
+				pending.cycles += 1
+
+				local settled = remaining < pending.remaining
+					or (pending.action ~= "reset" and pending.cycles > 2)
+
+				if settled then
+					State.pending[item.fruit] = nil
+					pending = nil
+				elseif os.clock() - pending.started > Constants.pending_timeout then
+					State.pending[item.fruit] = nil
+					pending = nil
+					set_status(item.fruit .. " did not settle - try again")
+				end
+			end
+
+			tile.frame.LayoutOrder = order
+			tile.title.Text = remaining > 1 and (name .. "  x" .. remaining) or name
+			tile.title.TextTransparency = pending and 0.45 or 0
+			tile.subtitle.Text = pending and (pending.action .. " in progress") or tile_sub(item, category)
+			tile.bar_track.Visible = pending ~= nil
+
+			for _, control in tile.actions do
+				control.Visible = State.trading and not pending
+			end
+		end
+	end
+
+	for token, tile in State.tiles do
+		if not seen[token] then
+			State.pending[token] = nil
+			tile.frame:Destroy()
+			State.tiles[token] = nil
+		end
+	end
+
+	fit()
+end
+
+local function set_start(label, locked)
+	State.start_locked = locked
+	Gui.start_label.Text = label
+
+	glide(Gui.start_label, { TextTransparency = locked and 0.5 or 0 })
+end
+
+local function set_trading(active)
+	State.trading = active
+	Gui.start.Visible = not active
+	Gui.accept.Visible = active
+	Gui.deny.Visible = active
+
+	if not active then
+		set_start("Start trade", false)
+	end
+
+	for _, tile in State.tiles do
+		for _, control in tile.actions do
+			control.Visible = active
+		end
+	end
+end
+
+function reset_fruit(fruit)
+	if not send_command("reset", fruit) then
+		return
+	end
+
+	local humanoid = State.humanoid
+
+	if humanoid then
+		humanoid.Sit = false
+		humanoid.Jump = true
+	end
+
+	State.seated = false
+	State.seat = nil
+	set_trading(false)
+	set_status("stood up to reset - start the trade again")
+end
+
+local function clear_tiles()
+	for token, tile in State.tiles do
+		tile.frame:Destroy()
+		State.tiles[token] = nil
+	end
+end
+
+local function open_control(trader)
+	State.trader = trader
+	Gui.seller.Text = trader.seller
+	apply_avatar(Gui.avatar, trader.seller)
+	Gui.subtitle.Text = "in " .. trader.seller .. "'s server"
+	Gui.list_panel.Visible = false
+	Gui.control_panel.Visible = true
+	set_trading(false)
+	set_status(money(trader.wanted_value_usd_cents) .. " wanted")
+	sync_tiles()
+end
+
+local function show_list()
+	State.trader = nil
+	State.seated = false
+	State.seat = nil
+	set_trading(false)
+	clear_tiles()
+	Gui.control_panel.Visible = false
+	Gui.list_panel.Visible = true
+end
+
+local function sea_name(place_id)
+	local key = tostring(place_id)
+	return Constants.sea_by_place[key] or ("place " .. key)
+end
+
+Services.teleport_service.TeleportInitFailed:Connect(function(player, result, message)
+	if player ~= Services.local_player then
+		return
+	end
+
+	State.busy = false
+	State.next_teleport = os.clock() + Constants.teleport_cooldown
+
+	local reason = (message ~= nil and message ~= "" and message)
+		or (typeof(result) == "EnumItem" and result.Name)
+		or "unknown"
+
+	Gui.subtitle.Text = "join failed: " .. reason
+end)
+
+--[[
+local function queue_resume()
+	local queue = queue_on_teleport
+		or (syn and syn.queue_on_teleport)
+		or (fluxus and fluxus.queue_on_teleport)
+
+	if type(queue) ~= "function" or not Constants.loader_url then
+		return false
+	end
+
+	local resume = "getgenv().nil_secret_key = "
+		.. string.format("%q", secret_key)
+		.. "\n"
+		.. "loadstring(game:HttpGet("
+		.. string.format("%q", Constants.loader_url)
+		.. "))()"
+
+	return (pcall(queue, resume))
+end
+]]
+
+local function travel_to_sea(trader)
+	local target = sea_name(trader.place_id)
+	local command = Constants.travel_by_place[tostring(trader.place_id)]
+
+	if not command then
+		Gui.subtitle.Text = trader.seller .. " is in " .. target .. " - no route there"
+		return
+	end
+
+	if os.clock() < State.next_teleport then
+		Gui.subtitle.Text = "waiting for the last teleport to settle"
+		return
+	end
+
+	State.next_teleport = os.clock() + Constants.teleport_cooldown
+
+	Gui.subtitle.Text = "travelling to " .. target .. (State.resuming and "" or " - re-run on arrival")
+
+	local ok, err = pcall(Remotes.commf.InvokeServer, Remotes.commf, command)
+
+	if not ok then
+		Gui.subtitle.Text = "travel to " .. target .. " failed: " .. tostring(err)
+		return
+	end
+
+	task.delay(Constants.travel_timeout, function()
+		if State.running then
+			Gui.subtitle.Text = "still in " .. sea_name(Constants.place_id) .. " - check the sea requirement"
+		end
+	end)
+end
+
+local function goto_server(trader)
+	if not trader.place_id or not trader.job_id then
+		Gui.subtitle.Text = "assigned, but no server was reported"
+		return
+	end
+
+	if tostring(trader.place_id) ~= Constants.place_id then
+		travel_to_sea(trader)
+		return
+	end
+
+	if trader.job_id == Constants.job_id then
+		open_control(trader)
+		return
+	end
+
+	if os.clock() < State.next_teleport then
+		Gui.subtitle.Text = "waiting for the last teleport to settle"
+		return
+	end
+
+	State.next_teleport = os.clock() + Constants.teleport_cooldown
+	Gui.subtitle.Text = "joining " .. trader.seller .. "'s server"
+
+	local ok, err = pcall(
+		Services.teleport_service.TeleportToPlaceInstance,
+		Services.teleport_service,
+		tonumber(trader.place_id),
+		trader.job_id,
+		Services.local_player
+	)
+
+	if not ok then
+		Gui.subtitle.Text = "join failed: " .. tostring(err)
+	end
+end
+
+local function join_trader(trader)
+	if State.busy then
+		return
+	end
+
+	if not State.receiver_id then
+		Gui.subtitle.Text = "this account is not a registered receiver"
+		return
+	end
+
+	State.busy = true
+	Gui.subtitle.Text = "joining " .. trader.seller
+
+	local decoded, status = api("POST", "/api/receiver/join", {
+		claim_token = trader.claim_token,
+		receiver_id = State.receiver_id,
+	})
+
+	State.busy = false
+
+	if status ~= 200 then
+		Gui.subtitle.Text = "join failed: " .. ((decoded and decoded.error) or tostring(status))
+		return
+	end
+
+	goto_server(trader)
+end
+
+local function build_row(trader, order)
+	local frame = surface({
+		Size = UDim2.new(1, 0, 0, Constants.row_height),
+		LayoutOrder = order,
+		Parent = Gui.rows,
+	})
+
+	local avatar = create("ImageLabel", {
+		BackgroundColor3 = Theme.lift,
+		BackgroundTransparency = 0.93,
+		BorderSizePixel = 0,
+		Size = UDim2.fromOffset(32, 32),
+		Position = UDim2.fromOffset(12, 11),
+		Parent = frame,
+	}, { corner(16), edge(0.9) })
+
+	local title = text({
+		TextSize = 13,
+		Size = UDim2.new(1, -170, 0, 15),
+		Position = UDim2.fromOffset(53, 12),
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		Parent = frame,
+	})
+
+	local subtitle = text({
+		Font = FONT,
+		TextSize = 11,
+		TextColor3 = Theme.sub,
+		Size = UDim2.new(1, -170, 0, 13),
+		Position = UDim2.fromOffset(53, 29),
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		Parent = frame,
+	})
+
+	local join, press = button("Join", {
+		Size = UDim2.fromOffset(72, 28),
+		Position = UDim2.new(1, -84, 0, 13),
+		Parent = frame,
+	}, "ghost")
+
+	lift(frame, hitbox(frame))
+	join.ZIndex = 6
+	press.ZIndex = 7
+
+	return { frame = frame, avatar = avatar, title = title, subtitle = subtitle, press = press }
+end
+
+local function sync_rows(waiting)
+	local order = 0
+
+	for _, trader in waiting do
+		order += 1
+		local row = State.rows[order]
+
+		if not row then
+			row = build_row(trader, order)
+			State.rows[order] = row
+		end
+
+		row.frame.Visible = true
+		row.title.Text = trader.seller
+		apply_avatar(row.avatar, trader.seller)
+		row.subtitle.Text = money(trader.wanted_value_usd_cents)
+
+		if row.connection then
+			row.connection:Disconnect()
+		end
+
+		row.connection = row.press.MouseButton1Click:Connect(function()
+			join_trader(trader)
+		end)
+	end
+
+	for index = order + 1, #State.rows do
+		State.rows[index].frame.Visible = false
+	end
+
+	Gui.empty.Visible = order == 0
+
+	if State.receiver_id then
+		Gui.subtitle.Text = order == 0 and "nothing waiting" or (order .. (order == 1 and " trader waiting" or " traders waiting"))
+	end
+
+	fit()
+end
+
+local function refresh()
+	local decoded, status = api("GET", "/api/receiver/traders")
+
+	if status ~= 200 or not decoded or not decoded.ok then
+		Gui.subtitle.Text = "api error " .. tostring(status)
+		return
+	end
+
+	State.traders = decoded.data.traders
+	State.receiver_id = nil
+
+	for _, account in decoded.data.receivers do
+		if account.roblox_username == Services.local_player.Name then
+			State.receiver_id = account.receiver_id
+		end
+	end
+
+	if not State.receiver_id then
+		Gui.subtitle.Text = "this account is not a registered receiver"
+	end
+
+	if State.trader then
+		for _, trader in State.traders do
+			if trader.hit_id == State.trader.hit_id then
+				State.trader = trader
+				sync_tiles()
+				return
+			end
+		end
+
+		show_list()
+	end
+
+	local waiting = {}
+
+	for _, trader in State.traders do
+		if trader.state == "waiting_in_server" then
+			waiting[#waiting + 1] = trader
+		end
+	end
+
+	sync_rows(waiting)
+end
+
+--start trade
+
+local function hold_seat()
+	local seller = State.trader and State.trader.seller
+
+	while State.running and State.seated and State.trader do
+		local humanoid = State.humanoid
+
+		if not humanoid or humanoid.SeatPart ~= State.seat then
+			State.seated = false
+			set_status("lost the seat")
+			return
+		end
+
+		local other = opposite_seat()
+		local occupant = other and other.Occupant
+		local character = occupant and occupant.Parent
+
+		if character and character.Name ~= seller then
+			set_status("seat taken, moving table")
+
+			local seat = free_table()
+
+			if seat and sit_on(seat) then
+				State.seat = seat
+				set_status("moved, waiting for " .. tostring(seller))
+			else
+				set_status("no empty table, waiting")
+			end
+		elseif character then
+			set_status(seller .. " is seated")
+			return
+		end
+
+		task.wait(1)
+	end
+end
+
+local function start_trade()
+	if State.busy or State.start_locked or not State.trader then
+		return
+	end
+
+	State.busy = true
+	set_start("Seating", true)
+	set_status("looking for an empty table")
+
+	local seat = free_table()
+
+	if not seat then
+		State.busy = false
+		set_start("Start trade", false)
+		set_status("no empty trade table")
+		return
+	end
+
+	if not sit_on(seat) then
+		State.busy = false
+		set_start("Start trade", false)
+		set_status("could not take the seat")
+		return
+	end
+
+	State.seat = seat
+	State.seated = true
+	set_status("seated, calling " .. State.trader.seller)
+
+	local sent = send_command("start_trade")
+	State.busy = false
+
+	if sent then
+		set_start("Waiting", true)
+		task.spawn(hold_seat)
+	else
+		set_start("Start trade", false)
+		set_status("could not reach " .. State.trader.seller)
+	end
+end
+
+--[[ main ]]
+
+build()
+draggable()
+
+Gui.close_press.MouseButton1Click:Connect(function()
+	State.running = false
+	Gui.screen:Destroy()
+end)
+
+Gui.back_press.MouseButton1Click:Connect(show_list)
+
+Gui.start_press.MouseButton1Click:Connect(function()
+	if not State.start_locked then
+		task.spawn(start_trade)
+	end
+end)
+
+Gui.accept_press.MouseButton1Click:Connect(function()
+	task.spawn(send_command, "accept")
+end)
+
+Gui.deny_press.MouseButton1Click:Connect(function()
+	task.spawn(send_command, "decline")
+end)
+
+task.spawn(function()
+	while State.running do
+		local phase = (os.clock() % 1.1) / 1.1
+
+		for _, tile in State.tiles do
+			if tile.bar_track.Visible then
+				tile.bar.Position = UDim2.fromScale(phase * 1.32 - 0.32, 0)
+			end
+		end
+
+		task.wait(0.03)
+	end
+end)
+
+Remotes.trade_event.OnClientEvent:Connect(function(kind)
+	if not State.trader then
+		return
+	end
+
+	if kind == "start" then
+		set_trading(true)
+		set_status("trading with " .. State.trader.seller)
+		return
+	end
+
+	if kind == "leave" then
+		State.seated = false
+		set_trading(false)
+		set_status("trade closed - start again when ready")
+	end
+end)
+
+--[[ State.resuming = queue_resume() ]]
+
+refresh()
+
+for _, trader in State.traders do
+	if State.receiver_id and trader.receiver_id == State.receiver_id then
+		if trader.job_id == Constants.job_id then
+			open_control(trader)
+		else
+			goto_server(trader)
+		end
+
+		break
+	end
+end
+
+while State.running do
+	task.wait(Constants.poll_seconds)
+
+	if State.running and not State.busy then
+		pcall(refresh)
+	end
+end
